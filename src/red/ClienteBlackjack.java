@@ -12,23 +12,26 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
 import javax.swing.JOptionPane;
+import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 
+import vista.PanelMesaJuego;
 import vista.VistaCliente;
 import vista.VistaLogin;
 
 /**
- * Controlador de red del cliente para el Blackjack multijugador.
- * Gestiona la comunicación entre VistaLogin, VistaCliente y el servidor TCP.
+ * Controlador de red del cliente para Casino Blackjack.
+ * Enlaza VistaLogin, VistaCliente (CardLayout) y PanelMesaJuego con el servidor TCP.
  *
  * @author Alejandro Martínez Torres
- * @version 3.0
- * @since 2026-11-19
+ * @version 4.0
+ * @since 2026-11-23
  */
 public class ClienteBlackjack {
 
-    private final VistaCliente vista;
     private final VistaLogin vistaLogin;
+    private final VistaCliente vista;
+    private final PanelMesaJuego mesa;
 
     private Socket socket;
     private BufferedReader entrada;
@@ -36,61 +39,125 @@ public class ClienteBlackjack {
 
     private volatile boolean conectado = false;
     private volatile boolean esMiTurno = false;
+    private volatile boolean esperandoReparto = false;
+    private volatile boolean puedeDoblarMano = false;
     private volatile int puntosActuales = 0;
     private volatile boolean accionAutoPendiente = false;
+    private String usuarioActual = "";
 
     public ClienteBlackjack(VistaLogin vistaLogin, VistaCliente vista) {
         this.vistaLogin = vistaLogin;
         this.vista = vista;
-        configurarEventosVista();
+        this.mesa = vista.getPanelMesa();
+        configurarEventos();
     }
 
-    private void configurarEventosVista() {
-        vista.getBtnDesconectar().addActionListener(e -> desconectar());
+    private void configurarEventos() {
+        // --- MENÚ PRINCIPAL Y NAVEGACIÓN ---
+        vista.setOnEntrarSolo(() -> {
+            if (!conectado) return;
+            esMiTurno = false;
+            esperandoReparto = false;
+            mesa.setModoAutoActivo(vista.isAutoDefectoActivo());
+            mesa.configurarModoSolo(usuarioActual, vista.getSaldoReal());
+            vista.mostrarPantalla(VistaCliente.CARD_MESA);
+            enviar(Protocolo.ENTRAR_SOLO);
+        });
 
-        vista.getBtnListo().addActionListener(e -> {
+        vista.setOnAbrirTorneos(() -> {
+            if (!conectado) return;
+            vista.mostrarPantalla(VistaCliente.CARD_TORNEOS);
+            enviar(Protocolo.VER_SALAS);
+        });
+
+        vista.setOnUnirseTorneo(salaId -> {
+            if (!conectado) return;
+            enviar(Protocolo.UNIRSE_TORNEO + Protocolo.SEP + salaId);
+        });
+
+        vista.setOnCancelarEsperaTorneo(() -> {
+            if (!conectado) return;
+            enviar(Protocolo.SALIR_MODO);
+            vista.mostrarPantalla(VistaCliente.CARD_TORNEOS);
+        });
+
+        vista.setOnAbrirTienda(() -> {
+            if (!conectado) return;
+            vista.mostrarPantalla(VistaCliente.CARD_TIENDA);
+            enviar(Protocolo.VER_PERFIL);
+        });
+
+        vista.setOnComprarItem(itemId -> {
+            if (conectado) enviar(Protocolo.COMPRAR + Protocolo.SEP + itemId);
+        });
+
+        vista.setOnEquiparItem(itemId -> {
+            if (conectado) enviar(Protocolo.EQUIPAR + Protocolo.SEP + itemId);
+        });
+
+        vista.setOnReclamarBono(() -> {
+            if (conectado) enviar(Protocolo.BONO_DIARIO);
+        });
+
+        vista.setOnAbrirEstadisticas(() -> {
+            if (!conectado) return;
+            vista.mostrarPantalla(VistaCliente.CARD_ESTADISTICAS);
+            enviar(Protocolo.STATS);
+            enviar(Protocolo.RANKING);
+        });
+
+        vista.setOnCerrarSesion(this::desconectar);
+
+        // --- MESA DE JUEGO ---
+        mesa.setOnVolverMenu(() -> {
+            if (mesa.isModoTorneo()) {
+                int opcion = JOptionPane.showConfirmDialog(vista,
+                        "¿Seguro que quieres abandonar el torneo en curso? Perderás la entrada.",
+                        "Abandonar Torneo", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                if (opcion != JOptionPane.YES_OPTION) return;
+            }
+            esMiTurno = false;
+            esperandoReparto = false;
+            enviar(Protocolo.SALIR_MODO);
+            vista.mostrarPantalla(VistaCliente.CARD_MENU);
+        });
+
+        mesa.setOnApostar(cantidad -> {
             if (conectado) {
-                vista.setListoHabilitado(false);
-                vista.limpiarMesa();
-                vista.actualizarEstado("Apuesta realizada (10 🪙). Esperando al resto...");
-                enviar(Protocolo.LISTO);
+                esperandoReparto = true;
+                enviar(Protocolo.APOSTAR + Protocolo.SEP + cantidad);
             }
         });
 
-        vista.getBtnPedirCarta().addActionListener(e -> {
+        mesa.setOnPedir(() -> {
             if (conectado && esMiTurno) {
                 esMiTurno = false;
-                vista.setTurnoActivo(false);
+                mesa.setTurnoActivo(false, false);
                 enviar(Protocolo.PEDIR);
             }
         });
 
-        vista.getBtnPlantarse().addActionListener(e -> {
+        mesa.setOnPlantarse(() -> {
             if (conectado && esMiTurno) {
                 esMiTurno = false;
-                vista.setTurnoActivo(false);
+                mesa.setTurnoActivo(false, false);
                 enviar(Protocolo.PLANTARSE);
             }
         });
 
-        vista.getChkModoAuto().addActionListener(e -> {
-            vista.setTurnoActivo(esMiTurno);
-            if (vista.isModoAutoActivo()) {
-                vista.agregarMensaje("[Sistema] Modo Automático activado.");
-                if (esMiTurno) {
-                    programarJugadaAutomatica();
-                }
-            } else {
-                vista.agregarMensaje("[Sistema] Modo Automático desactivado.");
+        mesa.setOnDoblar(() -> {
+            if (conectado && esMiTurno && puedeDoblarMano) {
+                esMiTurno = false;
+                puedeDoblarMano = false;
+                mesa.setTurnoActivo(false, false);
+                enviar(Protocolo.DOBLAR);
             }
         });
 
-        vista.getBtnMisEstadisticas().addActionListener(e -> {
-            if (conectado) enviar(Protocolo.STATS);
-        });
-
-        vista.getBtnVerRanking().addActionListener(e -> {
-            if (conectado) enviar(Protocolo.RANKING);
+        mesa.setOnCambioModoAuto(() -> {
+            if (mesa.isModoAutoActivo() && esMiTurno) {
+                programarJugadaAutomatica();
+            }
         });
 
         vista.addWindowListener(new WindowAdapter() {
@@ -109,6 +176,8 @@ public class ClienteBlackjack {
             return;
         }
 
+        vistaLogin.setBotonesHabilitados(false);
+
         Thread hiloConexion = new Thread(() -> {
             try {
                 socket = new Socket(host, Protocolo.PUERTO);
@@ -118,20 +187,30 @@ public class ClienteBlackjack {
                         new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
 
                 conectado = true;
-
                 String comando = "LOGIN".equals(tipoAccion) ? Protocolo.LOGIN : Protocolo.REGISTRO;
                 enviar(comando + Protocolo.SEP + usuario + Protocolo.SEP + password);
 
                 escucharServidor();
 
             } catch (IOException ex) {
-                if (!conectado) {
-                    JOptionPane.showMessageDialog(vistaLogin,
-                            "No se pudo conectar con el servidor en " + host + ":" + Protocolo.PUERTO,
-                            "Error de conexión", JOptionPane.ERROR_MESSAGE);
-                    vistaLogin.setVisible(true);
-                }
+                boolean estabaConectado = conectado;
+                conectado = false;
                 cerrarRecursosRed();
+
+                SwingUtilities.invokeLater(() -> {
+                    vistaLogin.setBotonesHabilitados(true);
+                    if (!estabaConectado) {
+                        JOptionPane.showMessageDialog(vistaLogin,
+                                "No se pudo conectar con el servidor en " + host + ":" + Protocolo.PUERTO,
+                                "Error de conexión", JOptionPane.ERROR_MESSAGE);
+                    } else {
+                        JOptionPane.showMessageDialog(vista,
+                                "Se perdió la conexión con el servidor.",
+                                "Desconectado", JOptionPane.WARNING_MESSAGE);
+                        vista.setVisible(false);
+                    }
+                    vistaLogin.setVisible(true);
+                });
             }
         }, "Hilo-Escucha-Cliente");
 
@@ -145,11 +224,13 @@ public class ClienteBlackjack {
         }
 
         if (conectado) {
-            vista.agregarMensaje("[Red] Se perdió la conexión con el servidor.");
+            conectado = false;
             cerrarRecursosRed();
-            vista.setConectado(false);
-            vista.setVisible(false);
-            vistaLogin.setVisible(true);
+            SwingUtilities.invokeLater(() -> {
+                vista.setVisible(false);
+                vistaLogin.setBotonesHabilitados(true);
+                vistaLogin.setVisible(true);
+            });
         }
     }
 
@@ -159,74 +240,218 @@ public class ClienteBlackjack {
 
         switch (comando) {
             case Protocolo.LOGIN_OK:
-            case Protocolo.REGISTRO_OK:
-                String usuario = partes.length > 1 ? partes[1] : "Jugador";
-                String saldo = partes.length > 2 ? partes[2] : "100";
+            case Protocolo.REGISTRO_OK: {
+                usuarioActual = partes.length > 1 ? partes[1] : "Jugador";
+                int saldo = partes.length > 2 ? parseEnteroSeguro(partes[2]) : 100;
 
-                vistaLogin.dispose();
-                vista.setVisible(true);
-                vista.setConectado(true);
-                vista.actualizarSaldo(saldo);
-                vista.limpiarMesa();
-                vista.actualizarEstado("Conectado como " + usuario + ". Pulsa 'Listo / Apostar'.");
-                vista.agregarMensaje("=== Sesión iniciada. Fichas: " + saldo + " 🪙 ===");
+                SwingUtilities.invokeLater(() -> {
+                    vistaLogin.setVisible(false);
+                    vistaLogin.setBotonesHabilitados(true);
+                    vista.configurarSesion(usuarioActual, saldo);
+                    vista.setVisible(true);
+                });
                 break;
+            }
 
             case Protocolo.LOGIN_ERROR:
-            case Protocolo.REGISTRO_ERROR:
+            case Protocolo.REGISTRO_ERROR: {
                 String motivo = partes.length > 1 ? partes[1] : "Error de autenticación.";
-                JOptionPane.showMessageDialog(vistaLogin, motivo, "Acceso Denegado", JOptionPane.WARNING_MESSAGE);
+                conectado = false;
                 cerrarRecursosRed();
-                vistaLogin.setVisible(true);
+                SwingUtilities.invokeLater(() -> {
+                    vistaLogin.setBotonesHabilitados(true);
+                    JOptionPane.showMessageDialog(vistaLogin, motivo, "Acceso Denegado", JOptionPane.WARNING_MESSAGE);
+                });
+                break;
+            }
+
+            case Protocolo.PERFIL: {
+                if (partes.length >= 6) {
+                    int saldo = parseEnteroSeguro(partes[1]);
+                    vista.actualizarPerfilCompleto(saldo, partes[2], partes[3], partes[4], partes[5]);
+                }
+                break;
+            }
+
+            case Protocolo.SALDO: {
+                if (partes.length >= 2) {
+                    int nuevoSaldo = parseEnteroSeguro(partes[1]);
+                    mesa.actualizarSaldo(nuevoSaldo);
+                    if (!mesa.isModoTorneo()) {
+                        vista.actualizarSaldoReal(nuevoSaldo);
+                    }
+                }
+                break;
+            }
+
+            case Protocolo.COMPRA_OK: {
+                if (partes.length >= 3) {
+                    int nuevoSaldo = parseEnteroSeguro(partes[2]);
+                    vista.actualizarSaldoReal(nuevoSaldo);
+                    SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(vista,
+                            "¡Compra realizada con éxito! Ya puedes equiparlo.",
+                            "Tienda Casino", JOptionPane.INFORMATION_MESSAGE));
+                }
+                break;
+            }
+
+            case Protocolo.EQUIPAR_OK:
                 break;
 
-            case Protocolo.ESTADO:
-                if (partes.length > 1) vista.actualizarEstado(partes[1]);
+            case Protocolo.BONO_OK: {
+                if (partes.length >= 2) {
+                    int nuevoSaldo = parseEnteroSeguro(partes[1]);
+                    vista.actualizarSaldoReal(nuevoSaldo);
+                    SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(vista,
+                            "¡Has recibido +100 fichas del Bono Diario!\nNuevo saldo: " + nuevoSaldo + " fichas.",
+                            "Bono Diario", JOptionPane.INFORMATION_MESSAGE));
+                }
                 break;
+            }
 
-            case Protocolo.MESA:
+            case Protocolo.ERROR_ACCION: {
+                String motivo = partes.length > 1 ? partes[1] : "No se pudo completar la acción.";
+                if (esperandoReparto) {
+                    esperandoReparto = false;
+                    mesa.cancelarApuestaEnCurso(motivo);
+                } else {
+                    SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(vista,
+                            motivo, "Aviso", JOptionPane.WARNING_MESSAGE));
+                }
+                break;
+            }
+
+            case Protocolo.ESTADO: {
+                if (partes.length > 1) {
+                    mesa.actualizarEstado(partes[1]);
+                }
+                break;
+            }
+
+            case Protocolo.MESA: {
                 if (partes.length >= 5) {
+                    esperandoReparto = false;
                     String cartasJugador = partes[1];
                     int ptsJugador = parseEnteroSeguro(partes[2]);
                     String cartasCrupier = partes[3];
                     int ptsCrupier = parseEnteroSeguro(partes[4]);
 
                     this.puntosActuales = ptsJugador;
-                    vista.actualizarJugador(cartasJugador, ptsJugador);
-                    vista.actualizarCrupier(cartasCrupier, ptsCrupier);
+                    int numCartas = (cartasJugador == null || "-".equals(cartasJugador.trim()) || cartasJugador.trim().isEmpty())
+                            ? 0 : cartasJugador.split(",").length;
+                    this.puedeDoblarMano = (numCartas == 2);
+
+                    mesa.actualizarMesa(cartasJugador, ptsJugador, cartasCrupier, ptsCrupier);
                 }
                 break;
+            }
 
-            case Protocolo.TURNO:
+            case Protocolo.TURNO: {
                 if (partes.length >= 2 && Protocolo.TURNO_TUYO.equals(partes[1])) {
                     esMiTurno = true;
-                    vista.actualizarEstado("¡Es tu turno!");
-                    vista.setTurnoActivo(true);
-                    if (vista.isModoAutoActivo()) programarJugadaAutomatica();
+                    mesa.setTurnoActivo(true, puedeDoblarMano);
+                    if (mesa.isModoAutoActivo()) {
+                        programarJugadaAutomatica();
+                    }
                 } else {
                     esMiTurno = false;
-                    vista.setTurnoActivo(false);
-                    String otro = partes.length >= 3 ? partes[2] : "otro jugador";
-                    vista.actualizarEstado("Esperando turno de " + otro + "...");
+                    mesa.setTurnoActivo(false, false);
                 }
                 break;
+            }
 
-            case Protocolo.FIN_RONDA:
+            case Protocolo.FIN_RONDA: {
                 esMiTurno = false;
-                vista.setTurnoActivo(false);
-                vista.setListoHabilitado(true);
-                if (partes.length >= 3) {
-                    vista.agregarMensaje(Protocolo.decodificarTexto(partes[1]));
-                    vista.actualizarSaldo(partes[2]);
-                } else if (partes.length > 1) {
-                    vista.agregarMensaje(Protocolo.decodificarTexto(partes[1]));
-                }
-                vista.actualizarEstado("Ronda finalizada. Pulsa 'Listo / Apostar' para otra mano.");
-                break;
+                esperandoReparto = false;
+                puedeDoblarMano = false;
 
-            case Protocolo.INFO:
-                if (partes.length > 1) vista.agregarMensaje(Protocolo.decodificarTexto(partes[1]));
+                String mensaje = partes.length > 1 ? Protocolo.decodificarTexto(partes[1]) : "Ronda finalizada.";
+                int nuevoSaldo = partes.length > 2 ? parseEnteroSeguro(partes[2]) : vista.getSaldoReal();
+
+                mesa.mostrarFinRonda(mensaje, nuevoSaldo);
+                if (!mesa.isModoTorneo()) {
+                    vista.actualizarSaldoReal(nuevoSaldo);
+                }
                 break;
+            }
+
+            case Protocolo.SALAS_ESTADO: {
+                if (partes.length > 1) {
+                    vista.actualizarEstadoSalas(partes[1]);
+                }
+                break;
+            }
+
+            case Protocolo.TORNEO_ESPERA: {
+                if (partes.length >= 7) {
+                    String nombreSala = partes[2];
+                    int numJug = parseEnteroSeguro(partes[3]);
+                    int maxJug = parseEnteroSeguro(partes[4]);
+                    int cuentaAtras = parseEnteroSeguro(partes[5]);
+                    String nombres = partes[6];
+                    vista.mostrarEsperaTorneo(nombreSala, numJug, maxJug, cuentaAtras, nombres);
+                }
+                break;
+            }
+
+            case Protocolo.TORNEO_INICIO: {
+                if (partes.length >= 6) {
+                    String nombreSala = partes[2];
+                    int segundos = parseEnteroSeguro(partes[3]);
+                    int fichasIniciales = parseEnteroSeguro(partes[4]);
+                    int premio = parseEnteroSeguro(partes[5]);
+
+                    esMiTurno = false;
+                    esperandoReparto = false;
+                    mesa.setModoAutoActivo(vista.isAutoDefectoActivo());
+                    mesa.configurarModoTorneo(usuarioActual, nombreSala, segundos, fichasIniciales, premio);
+                    vista.mostrarPantalla(VistaCliente.CARD_MESA);
+                }
+                break;
+            }
+
+            case Protocolo.TORNEO_TIEMPO: {
+                if (partes.length >= 2) {
+                    mesa.actualizarTiempoTorneo(parseEnteroSeguro(partes[1]));
+                }
+                break;
+            }
+
+            case Protocolo.TORNEO_MARCADOR: {
+                if (partes.length >= 2) {
+                    mesa.actualizarMarcadorTorneo(partes[1]);
+                }
+                break;
+            }
+
+            case Protocolo.TORNEO_FIN: {
+                esMiTurno = false;
+                esperandoReparto = false;
+                String resumen = partes.length > 1 ? Protocolo.decodificarTexto(partes[1]) : "Torneo finalizado.";
+                int saldoReal = partes.length > 2 ? parseEnteroSeguro(partes[2]) : vista.getSaldoReal();
+
+                vista.actualizarSaldoReal(saldoReal);
+                SwingUtilities.invokeLater(() -> {
+                    vista.mostrarPantalla(VistaCliente.CARD_MENU);
+                    JOptionPane.showMessageDialog(vista,
+                            resumen + "\nTu saldo actual en cuenta: " + saldoReal + " fichas.",
+                            "Resultado del Torneo", JOptionPane.INFORMATION_MESSAGE);
+                });
+                break;
+            }
+
+            case Protocolo.INFO: {
+                int idxSep = linea.indexOf(Protocolo.SEP);
+                if (idxSep >= 0) {
+                    String contenido = Protocolo.decodificarTexto(linea.substring(idxSep + 1));
+                    if (contenido.startsWith("Jugador:")) {
+                        vista.mostrarEstadisticasPersonales(contenido);
+                    } else if (contenido.startsWith("=== RANKING")) {
+                        vista.mostrarRankingGlobal(contenido);
+                    }
+                }
+                break;
+            }
 
             default:
                 break;
@@ -237,17 +462,17 @@ public class ClienteBlackjack {
         if (accionAutoPendiente) return;
         accionAutoPendiente = true;
 
-        Timer t = new Timer(800, e -> {
+        Timer t = new Timer(700, e -> {
             accionAutoPendiente = false;
-            if (!conectado || !esMiTurno || !vista.isModoAutoActivo()) return;
-            esMiTurno = false;
-            vista.setTurnoActivo(false);
+            if (!conectado || !esMiTurno || !mesa.isModoAutoActivo()) return;
 
-            if (puntosActuales < 17) {
-                vista.agregarMensaje("[Modo Auto] " + puntosActuales + " pts (< 17) -> Pidiendo carta...");
+            esMiTurno = false;
+            mesa.setTurnoActivo(false, false);
+
+            int umbral = vista.getUmbralModoAuto();
+            if (puntosActuales < umbral) {
                 enviar(Protocolo.PEDIR);
             } else {
-                vista.agregarMensaje("[Modo Auto] " + puntosActuales + " pts (>= 17) -> Plantándose.");
                 enviar(Protocolo.PLANTARSE);
             }
         });
@@ -256,16 +481,27 @@ public class ClienteBlackjack {
     }
 
     private synchronized void enviar(String mensaje) {
-        if (salida != null) salida.println(mensaje);
+        if (salida != null) {
+            salida.println(mensaje);
+        }
     }
 
     private void desconectar() {
+        boolean estaba = conectado;
         conectado = false;
         esMiTurno = false;
-        enviar(Protocolo.DESCONECTAR);
+        esperandoReparto = false;
+
+        if (estaba) {
+            enviar(Protocolo.DESCONECTAR);
+        }
         cerrarRecursosRed();
-        vista.setVisible(false);
-        vistaLogin.setVisible(true);
+
+        SwingUtilities.invokeLater(() -> {
+            vista.setVisible(false);
+            vistaLogin.setBotonesHabilitados(true);
+            vistaLogin.setVisible(true);
+        });
     }
 
     private void cerrarRecursosRed() {
@@ -285,24 +521,22 @@ public class ClienteBlackjack {
             ClienteBlackjack controlador = new ClienteBlackjack(vistaLogin, vistaCliente);
 
             vistaLogin.getBtnIniciarSesion().addActionListener(e -> {
-                if (vistaLogin.isDatosValidados()) {
+                if (vistaLogin.validarCampos()) {
                     controlador.conectar(
-                        vistaLogin.getHost(), 
-                        vistaLogin.getUsuario(), 
-                        vistaLogin.getPassword(), 
-                        "LOGIN"
-                    );
+                            vistaLogin.getHost(),
+                            vistaLogin.getUsuario(),
+                            vistaLogin.getPassword(),
+                            "LOGIN");
                 }
             });
 
             vistaLogin.getBtnRegistrarse().addActionListener(e -> {
-                if (vistaLogin.isDatosValidados()) {
+                if (vistaLogin.validarCampos()) {
                     controlador.conectar(
-                        vistaLogin.getHost(), 
-                        vistaLogin.getUsuario(), 
-                        vistaLogin.getPassword(), 
-                        "REGISTRO"
-                    );
+                            vistaLogin.getHost(),
+                            vistaLogin.getUsuario(),
+                            vistaLogin.getPassword(),
+                            "REGISTRO");
                 }
             });
 

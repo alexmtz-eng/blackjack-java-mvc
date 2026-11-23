@@ -85,16 +85,88 @@ public class GestorCartas {
 
         String archivo = reversosDisponibles.getOrDefault(reversoActual, "reverso_azul.jpg");
         URL url = GestorCartas.class.getResource(RUTA_REVERSOS + archivo);
-        ImageIcon icono;
-
-        if (url != null) {
-            icono = procesarImagen(url, true);
-        } else {
-            icono = crearCartaRespaldo("BACK");
-        }
+        ImageIcon icono = (url != null)
+                ? procesarImagen(url, true)
+                : crearReversoEstilizado(reversoActual);
 
         cache.put(claveCache, icono);
         return icono;
+    }
+
+    /**
+     * Genera un reverso clásico vectorial de respaldo si aún no existe el JPG en recursos.
+     */
+    private static ImageIcon crearReversoEstilizado(String nombreReverso) {
+    	Color fondo = new Color(24, 58, 132);
+        Color acento = new Color(218, 176, 72);
+        if ("Rojo Casino".equals(nombreReverso)) {
+            fondo = new Color(162, 24, 30);
+        } else if ("Esmeralda Real".equals(nombreReverso)) {
+            fondo = new Color(16, 102, 58);
+        } else if ("Púrpura Real".equals(nombreReverso)) {
+            fondo = new Color(82, 24, 118);
+            acento = new Color(225, 210, 150);
+        } else if ("Negro y Oro".equals(nombreReverso)) {
+            fondo = new Color(24, 24, 28);
+            acento = new Color(242, 200, 82);
+        } else if ("Oro Puro VIP".equals(nombreReverso)) {
+            fondo = new Color(156, 116, 24);
+            acento = new Color(255, 240, 170);
+        }
+        if ("Rojo Casino".equals(nombreReverso)) {
+            fondo = new Color(162, 24, 30);
+        } else if ("Negro y Oro".equals(nombreReverso)) {
+            fondo = new Color(24, 24, 28);
+            acento = new Color(242, 200, 82);
+        }
+
+        BufferedImage img = new BufferedImage(ANCHO_CARTA, ALTO_CARTA, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g2 = img.createGraphics();
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+        // Base blanca con esquinas redondeadas
+        g2.setColor(Color.WHITE);
+        g2.fill(new RoundRectangle2D.Float(0, 0, ANCHO_CARTA, ALTO_CARTA, 10, 10));
+
+        // Panel interior de color
+        g2.setColor(fondo);
+        g2.fill(new RoundRectangle2D.Float(5, 5, ANCHO_CARTA - 10, ALTO_CARTA - 10, 7, 7));
+
+        // Doble marco dorado
+        g2.setColor(acento);
+        g2.setStroke(new BasicStroke(1.4f));
+        g2.draw(new RoundRectangle2D.Float(8, 8, ANCHO_CARTA - 16, ALTO_CARTA - 16, 5, 5));
+
+        // Patrón romboidal sutil
+        g2.setColor(new Color(acento.getRed(), acento.getGreen(), acento.getBlue(), 85));
+        g2.setStroke(new BasicStroke(0.9f));
+        for (int y = 16; y <= ALTO_CARTA - 22; y += 14) {
+            for (int x = 14; x <= ANCHO_CARTA - 20; x += 14) {
+                g2.drawLine(x, y + 6, x + 6, y);
+                g2.drawLine(x + 6, y, x + 12, y + 6);
+                g2.drawLine(x + 12, y + 6, x + 6, y + 12);
+                g2.drawLine(x + 6, y + 12, x, y + 6);
+            }
+        }
+
+        // Medallón central
+        int cx = ANCHO_CARTA / 2;
+        int cy = ALTO_CARTA / 2;
+        g2.setColor(fondo.darker());
+        g2.fillOval(cx - 15, cy - 15, 30, 30);
+        g2.setColor(acento);
+        g2.setStroke(new BasicStroke(1.6f));
+        g2.drawOval(cx - 15, cy - 15, 30, 30);
+        g2.setFont(new Font(Font.SERIF, Font.BOLD, 16));
+        g2.drawString("♠", cx - 5, cy + 6);
+
+        // Borde exterior fino
+        g2.setColor(new Color(40, 40, 40));
+        g2.setStroke(new BasicStroke(1.2f));
+        g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, ANCHO_CARTA - 1, ALTO_CARTA - 1, 10, 10));
+
+        g2.dispose();
+        return new ImageIcon(img);
     }
 
     public static List<String> getReversosDisponibles() {
@@ -218,5 +290,13 @@ public class GestorCartas {
         g2.drawString(texto.length() > 10 ? texto.substring(0, 10) : texto, 8, ALTO_CARTA / 2);
         g2.dispose();
         return new ImageIcon(img);
+    }
+    static {
+        reversosDisponibles.put("Azul Clásico", "reverso_azul.jpg");
+        reversosDisponibles.put("Rojo Casino", "reverso_rojo.jpg");
+        reversosDisponibles.put("Esmeralda Real", "reverso_esmeralda.jpg");
+        reversosDisponibles.put("Púrpura Real", "reverso_purpura.jpg");
+        reversosDisponibles.put("Negro y Oro", "reverso_negro.jpg");
+        reversosDisponibles.put("Oro Puro VIP", "reverso_oro.jpg");
     }
 }
