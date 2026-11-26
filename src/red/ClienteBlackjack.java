@@ -1,5 +1,6 @@
 package red;
 
+import java.awt.Color;
 import java.awt.EventQueue;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
@@ -21,10 +22,11 @@ import vista.VistaLogin;
 
 /**
  * Controlador de red del cliente para Casino Blackjack.
- * Enlaza VistaLogin, VistaCliente (CardLayout) y PanelMesaJuego con el servidor TCP.
+ * Enlaza VistaLogin, VistaCliente (CardLayout) y PanelMesaJuego con el servidor TCP,
+ * e incorpora un Modo Automático basado en Estrategia Básica de Blackjack.
  *
  * @author Alejandro Martínez Torres
- * @version 4.0
+ * @version 4.1
  * @since 2026-11-23
  */
 public class ClienteBlackjack {
@@ -42,8 +44,22 @@ public class ClienteBlackjack {
     private volatile boolean esperandoReparto = false;
     private volatile boolean puedeDoblarMano = false;
     private volatile int puntosActuales = 0;
+    private volatile int cartaVisibleCrupier = 0;
+    private volatile boolean manoBlandaActual = false;
+    private volatile int saldoMesaActual = 0;
+    private volatile int apuestaActualMano = 0;
     private volatile boolean accionAutoPendiente = false;
     private String usuarioActual = "";
+
+    private static class DecisionIA {
+        final String comando;
+        final String motivo;
+
+        DecisionIA(String comando, String motivo) {
+            this.comando = comando;
+            this.motivo = motivo;
+        }
+    }
 
     public ClienteBlackjack(VistaLogin vistaLogin, VistaCliente vista) {
         this.vistaLogin = vistaLogin;
@@ -58,8 +74,10 @@ public class ClienteBlackjack {
             if (!conectado) return;
             esMiTurno = false;
             esperandoReparto = false;
+            saldoMesaActual = vista.getSaldoReal();
+            apuestaActualMano = 0;
             mesa.setModoAutoActivo(vista.isAutoDefectoActivo());
-            mesa.configurarModoSolo(usuarioActual, vista.getSaldoReal());
+            mesa.configurarModoSolo(usuarioActual, saldoMesaActual);
             vista.mostrarPantalla(VistaCliente.CARD_MESA);
             enviar(Protocolo.ENTRAR_SOLO);
         });
@@ -118,6 +136,7 @@ public class ClienteBlackjack {
             }
             esMiTurno = false;
             esperandoReparto = false;
+            apuestaActualMano = 0;
             enviar(Protocolo.SALIR_MODO);
             vista.mostrarPantalla(VistaCliente.CARD_MENU);
         });
@@ -125,6 +144,7 @@ public class ClienteBlackjack {
         mesa.setOnApostar(cantidad -> {
             if (conectado) {
                 esperandoReparto = true;
+                apuestaActualMano = cantidad;
                 enviar(Protocolo.APOSTAR + Protocolo.SEP + cantidad);
             }
         });
@@ -243,6 +263,7 @@ public class ClienteBlackjack {
             case Protocolo.REGISTRO_OK: {
                 usuarioActual = partes.length > 1 ? partes[1] : "Jugador";
                 int saldo = partes.length > 2 ? parseEnteroSeguro(partes[2]) : 100;
+                saldoMesaActual = saldo;
 
                 SwingUtilities.invokeLater(() -> {
                     vistaLogin.setVisible(false);
@@ -276,6 +297,7 @@ public class ClienteBlackjack {
             case Protocolo.SALDO: {
                 if (partes.length >= 2) {
                     int nuevoSaldo = parseEnteroSeguro(partes[1]);
+                    saldoMesaActual = nuevoSaldo;
                     mesa.actualizarSaldo(nuevoSaldo);
                     if (!mesa.isModoTorneo()) {
                         vista.actualizarSaldoReal(nuevoSaldo);
@@ -313,6 +335,7 @@ public class ClienteBlackjack {
                 String motivo = partes.length > 1 ? partes[1] : "No se pudo completar la acción.";
                 if (esperandoReparto) {
                     esperandoReparto = false;
+                    apuestaActualMano = 0;
                     mesa.cancelarApuestaEnCurso(motivo);
                 } else {
                     SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(vista,
@@ -337,6 +360,9 @@ public class ClienteBlackjack {
                     int ptsCrupier = parseEnteroSeguro(partes[4]);
 
                     this.puntosActuales = ptsJugador;
+                    this.cartaVisibleCrupier = obtenerValorCartaVisible(cartasCrupier, ptsCrupier);
+                    this.manoBlandaActual = detectarManoBlanda(cartasJugador, ptsJugador);
+
                     int numCartas = (cartasJugador == null || "-".equals(cartasJugador.trim()) || cartasJugador.trim().isEmpty())
                             ? 0 : cartasJugador.split(",").length;
                     this.puedeDoblarMano = (numCartas == 2);
@@ -364,9 +390,11 @@ public class ClienteBlackjack {
                 esMiTurno = false;
                 esperandoReparto = false;
                 puedeDoblarMano = false;
+                apuestaActualMano = 0;
 
                 String mensaje = partes.length > 1 ? Protocolo.decodificarTexto(partes[1]) : "Ronda finalizada.";
                 int nuevoSaldo = partes.length > 2 ? parseEnteroSeguro(partes[2]) : vista.getSaldoReal();
+                saldoMesaActual = nuevoSaldo;
 
                 mesa.mostrarFinRonda(mensaje, nuevoSaldo);
                 if (!mesa.isModoTorneo()) {
@@ -403,6 +431,8 @@ public class ClienteBlackjack {
 
                     esMiTurno = false;
                     esperandoReparto = false;
+                    saldoMesaActual = fichasIniciales;
+                    apuestaActualMano = 0;
                     mesa.setModoAutoActivo(vista.isAutoDefectoActivo());
                     mesa.configurarModoTorneo(usuarioActual, nombreSala, segundos, fichasIniciales, premio);
                     vista.mostrarPantalla(VistaCliente.CARD_MESA);
@@ -427,8 +457,10 @@ public class ClienteBlackjack {
             case Protocolo.TORNEO_FIN: {
                 esMiTurno = false;
                 esperandoReparto = false;
+                apuestaActualMano = 0;
                 String resumen = partes.length > 1 ? Protocolo.decodificarTexto(partes[1]) : "Torneo finalizado.";
                 int saldoReal = partes.length > 2 ? parseEnteroSeguro(partes[2]) : vista.getSaldoReal();
+                saldoMesaActual = saldoReal;
 
                 vista.actualizarSaldoReal(saldoReal);
                 SwingUtilities.invokeLater(() -> {
@@ -458,27 +490,149 @@ public class ClienteBlackjack {
         }
     }
 
+    // ==================== IA: ESTRATEGIA BÁSICA DE BLACKJACK ====================
+
     private void programarJugadaAutomatica() {
         if (accionAutoPendiente) return;
         accionAutoPendiente = true;
 
-        Timer t = new Timer(700, e -> {
+        Timer t = new Timer(850, e -> {
             accionAutoPendiente = false;
             if (!conectado || !esMiTurno || !mesa.isModoAutoActivo()) return;
 
+            DecisionIA decision = decidirJugadaIA();
             esMiTurno = false;
-            mesa.setTurnoActivo(false, false);
-
-            int umbral = vista.getUmbralModoAuto();
-            if (puntosActuales < umbral) {
-                enviar(Protocolo.PEDIR);
-            } else {
-                enviar(Protocolo.PLANTARSE);
+            if (Protocolo.DOBLAR.equals(decision.comando)) {
+                puedeDoblarMano = false;
             }
+            mesa.setTurnoActivo(false, false);
+            mesa.actualizarEstado("[IA] " + decision.motivo, new Color(140, 226, 255));
+            enviar(decision.comando);
         });
         t.setRepeats(false);
         t.start();
     }
+
+    /**
+     * Decide la jugada óptima según Estrategia Básica de Blackjack:
+     * distingue mano blanda (As = 11) y mano dura, analiza la carta visible
+     * del crupier y dobla (x2) cuando es ventajoso y hay saldo suficiente.
+     */
+    private DecisionIA decidirJugadaIA() {
+        int pts = puntosActuales;
+        int crupier = cartaVisibleCrupier;
+        int umbral = vista.getUmbralModoAuto();
+        boolean puedePagarDoblar = puedeDoblarMano && apuestaActualMano > 0 && saldoMesaActual >= apuestaActualMano;
+        String textoCrupier = (crupier == 11) ? "As" : String.valueOf(crupier);
+
+        // --- 1. MANO BLANDA (contiene As contando como 11) ---
+        if (manoBlandaActual) {
+            if (pts >= Math.max(19, umbral)) {
+                return new DecisionIA(Protocolo.PLANTARSE,
+                        "Mano blanda " + pts + " -> Se planta (puntuación fuerte).");
+            }
+            if (pts == 18) {
+                if (puedePagarDoblar && crupier >= 3 && crupier <= 6) {
+                    return new DecisionIA(Protocolo.DOBLAR,
+                            "18 blando vs Crupier " + textoCrupier + " -> ¡Dobla (x2)!");
+                }
+                if (crupier >= 9) {
+                    return new DecisionIA(Protocolo.PEDIR,
+                            "18 blando vs Crupier " + textoCrupier + " -> Pide carta (sin riesgo).");
+                }
+                return new DecisionIA(Protocolo.PLANTARSE,
+                        "18 blando vs Crupier " + textoCrupier + " -> Se planta.");
+            }
+            if (puedePagarDoblar && ((pts == 17 && crupier >= 3 && crupier <= 6)
+                    || ((pts == 15 || pts == 16) && crupier >= 4 && crupier <= 6)
+                    || ((pts == 13 || pts == 14) && crupier >= 5 && crupier <= 6))) {
+                return new DecisionIA(Protocolo.DOBLAR,
+                        pts + " blando vs Crupier " + textoCrupier + " -> ¡Dobla (x2)!");
+            }
+            return new DecisionIA(Protocolo.PEDIR,
+                    pts + " blando vs Crupier " + textoCrupier + " -> Pide carta.");
+        }
+
+        // --- 2. MANO DURA ---
+        if (pts >= umbral) {
+            return new DecisionIA(Protocolo.PLANTARSE,
+                    pts + " puntos (>= " + umbral + ") -> Se planta.");
+        }
+        if (pts >= 13 && pts <= 16) {
+            if (crupier >= 2 && crupier <= 6) {
+                return new DecisionIA(Protocolo.PLANTARSE,
+                        pts + " vs Crupier débil (" + textoCrupier + ") -> Se planta.");
+            }
+            return new DecisionIA(Protocolo.PEDIR,
+                    pts + " vs Crupier fuerte (" + textoCrupier + ") -> Pide carta.");
+        }
+        if (pts == 12) {
+            if (crupier >= 4 && crupier <= 6) {
+                return new DecisionIA(Protocolo.PLANTARSE,
+                        "12 vs Crupier débil (" + textoCrupier + ") -> Se planta.");
+            }
+            return new DecisionIA(Protocolo.PEDIR,
+                    "12 vs Crupier " + textoCrupier + " -> Pide carta.");
+        }
+        if (pts == 11) {
+            if (puedePagarDoblar && crupier <= 10) {
+                return new DecisionIA(Protocolo.DOBLAR,
+                        "11 vs Crupier " + textoCrupier + " -> ¡Dobla apuesta (x2)!");
+            }
+            return new DecisionIA(Protocolo.PEDIR, "11 puntos -> Pide carta.");
+        }
+        if (pts == 10) {
+            if (puedePagarDoblar && crupier >= 2 && crupier <= 9) {
+                return new DecisionIA(Protocolo.DOBLAR,
+                        "10 vs Crupier " + textoCrupier + " -> ¡Dobla apuesta (x2)!");
+            }
+            return new DecisionIA(Protocolo.PEDIR, "10 vs Crupier " + textoCrupier + " -> Pide carta.");
+        }
+        if (pts == 9 && puedePagarDoblar && crupier >= 3 && crupier <= 6) {
+            return new DecisionIA(Protocolo.DOBLAR,
+                    "9 vs Crupier débil (" + textoCrupier + ") -> ¡Dobla apuesta (x2)!");
+        }
+
+        return new DecisionIA(Protocolo.PEDIR, pts + " puntos -> Pide carta.");
+    }
+
+    private boolean detectarManoBlanda(String cartasTexto, int puntosOptimos) {
+        if (cartasTexto == null || cartasTexto.isEmpty()) return false;
+        int sumaMinima = 0;
+        boolean tieneAs = false;
+        for (String carta : cartasTexto.split(",")) {
+            String t = carta.trim();
+            if (t.isEmpty() || "[Oculta]".equalsIgnoreCase(t)) continue;
+            String rango = t.split(" de ")[0].trim().toUpperCase();
+            if ("AS".equals(rango)) {
+                tieneAs = true;
+                sumaMinima += 1;
+            } else if ("J".equals(rango) || "Q".equals(rango) || "K".equals(rango)) {
+                sumaMinima += 10;
+            } else {
+                try {
+                    sumaMinima += Integer.parseInt(rango);
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return tieneAs && (sumaMinima + 10 == puntosOptimos);
+    }
+
+    private int obtenerValorCartaVisible(String cartasCrupier, int fallback) {
+        if (cartasCrupier == null || cartasCrupier.trim().isEmpty()) return fallback;
+        String primera = cartasCrupier.split(",")[0].trim();
+        if (primera.isEmpty() || "[Oculta]".equalsIgnoreCase(primera)) return fallback;
+        String rango = primera.split(" de ")[0].trim().toUpperCase();
+        if ("AS".equals(rango)) return 11;
+        if ("J".equals(rango) || "Q".equals(rango) || "K".equals(rango)) return 10;
+        try {
+            return Integer.parseInt(rango);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    // ==================== RED Y CIERRE ====================
 
     private synchronized void enviar(String mensaje) {
         if (salida != null) {
@@ -491,6 +645,7 @@ public class ClienteBlackjack {
         conectado = false;
         esMiTurno = false;
         esperandoReparto = false;
+        apuestaActualMano = 0;
 
         if (estaba) {
             enviar(Protocolo.DESCONECTAR);
